@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "description": "PATH list cleaner: drops empties, duplicates, relative and missing entries with a per-entry verdict table.",
+  "name": "io.github.CloudCorpRecords/pathclean",
+  "packages": [],
+  "remotes": [],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/CloudCorpRecords/pathclean"
+  },
+  "title": "pathclean",
+  "version": "0.1.0"
+}

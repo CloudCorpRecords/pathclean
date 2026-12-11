@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# pathclean - PATH list cleaner.
+# Usage:
+#   pathclean [--no-check] [--keep-relative] [colon-list]
+#   pathclean mcp
+# With no list, cleans $PATH. Drops empty entries (which mean the
+# current directory), duplicates (after trimming a trailing slash),
+# relative entries (unless --keep-relative), and entries that are not
+# existing directories (unless --no-check). Order of first appearance
+# is preserved. Read-only: it prints, it never changes your shell.
+# Dependencies: bash; jq only for mcp mode.
+set -u
+export LC_ALL=C
+PROG=pathclean
+usage() {
+  cat >&2 <<'EOF'
+pathclean - PATH list cleaner
+Usage:
+  pathclean [--no-check] [--keep-relative] [colon-list]
+  pathclean mcp     Serve the path_clean tool over MCP stdio.
+  pathclean --help
+No list means $PATH. Output: cleaned list, counts, per-entry verdicts.
+EOF
+}
+clean() {
+  local check=$1 keep_rel=$2 list=$3
+  local rest entry norm verdict cleaned="" seen=":" kept=0 dropped=0 table="" done=0
+  rest=$list
+  # Split on colons by hand so empty entries survive to be reported.
+  while :; do
+    case "$rest" in
+      *:*) entry=${rest%%:*}; rest=${rest#*:} ;;
+      *) entry=$rest; done=1 ;;
+    esac
+    norm=$entry
+    while [ "${#norm}" -gt 1 ] && [ "${norm%/}" != "$norm" ]; do norm=${norm%/}; done
+    if [ -z "$entry" ]; then verdict="drop empty (means current directory)"
+    elif [ "${seen#*":$norm:"}" != "$seen" ]; then verdict="drop duplicate"
+    else
+      seen="$seen$norm:"
+      case "$norm" in
+        /*) if [ "$check" = 1 ] && [ ! -d "$norm" ]; then verdict="drop missing"; else verdict="keep"; fi ;;
+        '~'|'~'/*) verdict="drop relative (unexpanded tilde)"; [ "$keep_rel" = 1 ] && verdict="keep relative" ;;
+        *) if [ "$keep_rel" = 1 ]; then verdict="keep relative"; else verdict="drop relative"; fi ;;
+      esac
+    fi
+    case "$verdict" in
+      keep*) kept=$((kept+1)); [ -n "$cleaned" ] && cleaned="$cleaned:"; cleaned="$cleaned$norm" ;;
+      *) dropped=$((dropped+1)) ;;
+    esac
+    table="${table}  ${verdict}: ${entry:-(empty)}
+"
+    [ "$done" = 1 ] && break
+  done
+  printf 'cleaned: %s\n' "$cleaned"
+  printf 'kept: %s\n' "$kept"
+  printf 'dropped: %s\n' "$dropped"
+  printf 'entries:\n%s' "$table"
+}
+mcp_respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+serve_mcp() {
+  command -v jq >/dev/null 2>&1 || { echo "$PROG: mcp mode needs jq" >&2; return 1; }
+  local line id method
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    method=$(printf '%s' "$line" | jq -r '.method // ""' 2>/dev/null) || continue
+    id=$(printf '%s' "$line" | jq -c '.id // null' 2>/dev/null)
+    case "$method" in
+      initialize) mcp_respond "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"pathclean","version":"0.1.0"}}' ;;
+      notifications/*) : ;;
+      ping) mcp_respond "$id" '{}' ;;
+      tools/list) mcp_respond "$id" '{"tools":[{"name":"path_clean","description":"Clean a colon-separated PATH list: drop empties, duplicates, relative and missing entries, with a per-entry verdict table.","inputSchema":{"type":"object","properties":{"list":{"type":"string"},"check":{"type":"boolean"},"keep_relative":{"type":"boolean"}},"required":[]}}]}' ;;
+      tools/call)
+        local name list check keep_rel out iserr=false
+        name=$(printf '%s' "$line" | jq -r '.params.name // ""')
+        if [ "$name" != "path_clean" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool"}}\n' "$id"; continue; fi
+        list=$(printf '%s' "$line" | jq -r '.params.arguments.list // ""')
+        [ -z "$list" ] && list=${PATH:-}
+        check=$(printf '%s' "$line" | jq -r 'if .params.arguments.check == false then 0 else 1 end')
+        keep_rel=$(printf '%s' "$line" | jq -r 'if .params.arguments.keep_relative == true then 1 else 0 end')
+        out=$(clean "$check" "$keep_rel" "$list")
+        jq -cn --arg i "$id" --arg text "$out" --argjson e "$iserr" '{jsonrpc:"2.0",id:($i|fromjson),result:{content:[{type:"text",text:$text}],isError:$e}}'
+        ;;
+      *) [ "$id" != "null" ] && printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+    esac
+  done
+}
+main() {
+  local check=1 keep_rel=0 list="" have=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      mcp) serve_mcp; return $? ;;
+      --no-check) check=0; shift ;;
+      --keep-relative) keep_rel=1; shift ;;
+      -h|--help) usage; return 0 ;;
+      --) shift ;;
+      -*) echo "$PROG: unknown option: $1" >&2; return 2 ;;
+      *) [ "$have" = 1 ] && { echo "$PROG: one list only" >&2; return 2; }; list=$1; have=1; shift ;;
+    esac
+  done
+  [ "$have" = 0 ] && list=${PATH:-}
+  clean "$check" "$keep_rel" "$list"
+}
+main "$@"
